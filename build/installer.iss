@@ -52,6 +52,8 @@ Name: "autostart"; Description: "Arrancar &AI-Stack al iniciar Windows (oculto)"
 ; The PyInstaller one-dir bundle produced by build.bat / CI.
 Source: "..\dist\AI-Stack-Dashboard\*"; DestDir: "{app}"; \
     Flags: ignoreversion recursesubdirs createallsubdirs
+; Firewall helper (run hidden by [Run] / [UninstallRun] as admin).
+Source: "firewall-rules.ps1"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
@@ -60,12 +62,9 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; \
     Tasks: desktopicon
 
 [Run]
-; --- firewall (admin context, guarded so re-installs never duplicate rules) ---
+; --- firewall (admin context, guarded + idempotent, see firewall-rules.ps1) ---
 Filename: "powershell.exe"; \
-    Parameters: "-NoProfile -ExecutionPolicy Bypass -Command ""$n='AI-Stack DeepSeek Harness 3080 (Tailscale only)'; if (-not (Get-NetFirewallRule -DisplayName $n -ErrorAction SilentlyContinue)) { New-NetFirewallRule -DisplayName $n -Direction Inbound -Action Allow -Protocol TCP -LocalPort 3080 -RemoteAddress 100.64.0.0/10 -Profile Any | Out-Null }"""; \
-    Flags: runhidden
-Filename: "powershell.exe"; \
-    Parameters: "-NoProfile -ExecutionPolicy Bypass -Command ""$n='AI-Stack Hermes 8000 (Tailscale only)'; if (-not (Get-NetFirewallRule -DisplayName $n -ErrorAction SilentlyContinue)) { New-NetFirewallRule -DisplayName $n -Direction Inbound -Action Allow -Protocol TCP -LocalPort 8000 -RemoteAddress 100.64.0.0/10 -Profile Any | Out-Null }"""; \
+    Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\firewall-rules.ps1"""; \
     Flags: runhidden
 
 ; --- autostart at login (per-user, hidden .vbs in shell:startup) -------------
@@ -79,9 +78,9 @@ Filename: "{app}\{#MyAppExeName}"; \
     Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [UninstallRun]
-; Remove our firewall rules on uninstall (guarded - shared names only).
+; Remove our firewall rules on uninstall (script deletes only our named rules).
 Filename: "powershell.exe"; \
-    Parameters: "-NoProfile -ExecutionPolicy Bypass -Command ""'AI-Stack DeepSeek Harness 3080 (Tailscale only)','AI-Stack Hermes 8000 (Tailscale only)' | ForEach-Object { Get-NetFirewallRule -DisplayName $_ -ErrorAction SilentlyContinue | Remove-NetFirewallRule }"""; \
+    Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\firewall-rules.ps1"" -Remove"; \
     Flags: runhidden
 ; Remove the per-user autostart scripts.
 Filename: "{cmd}"; \
