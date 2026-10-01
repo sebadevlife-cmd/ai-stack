@@ -1,0 +1,432 @@
+"""Modules A & B - dependency detection and installation (idempotent).
+
+Every ``ensure_*`` function first checks whether the component is already
+present/healthy and only then performs (potentially expensive) installation
+steps. All functions are safe to call repeatedly and never raise - they return
+a :class:`StepResult` the UI can render.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import re
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+import config
+from core import process
+
+log = logging.getLogger("aistack.installer")
+
+ProgressFn = Callable[[str], None]
+
+_DEPS_MARKER = config.HERMES_DIR / ".aistack-deps-installed"
+
+
+# ---------------------------------------------------------------------------
+# Result type
+# ---------------------------------------------------------------------------
+
+@dataclass
+class StepResult:
+    """Outcome of one installation/orchestration step."""
+
+    ok: bool
+    message: str
+    detail: str = ""
+
+    def __str__(self) -> str:  # pragma: no cover - convenience for logging
+        text = f"[{'OK ' if self.ok else 'FAIL'}] {self.message}"
+        if self.detail:
+            text += f" - {self.detail}"
+        return text
+
+
+def _report(progress: ProgressFn | None, text: str) -> None:
+    log.info(text)
+    if progress:
+        try:
+            progress(text)
+        except Exception:  # noqa: BLE001 - UI callback must not break installs
+            pass
+
+
+def _python_exe() -> str | None:
+    """Interpreter usable for pip/uvicorn child processes.
+
+    When frozen (PyInstaller) ``sys.executable`` is the app itself, so we fall
+    back to any system python on PATH.
+    """
+    if not getattr(sys, "frozen", False):
+        return sys.executable
+    return process.which("python") or process.which("py")
+
+
+# ---------------------------------------------------------------------------
+# winget bootstrap
+# ---------------------------------------------------------------------------
+
+def winget_install(package_id: str, progress: ProgressFn | None = None) -> StepResult:
+    """Install a package with winget (silent). Safe to re-run."""
+    if process.which("winget") is None:
+        return StepResult(
+            False, "winget is not available",
+            "Install 'App Installer' from the Microsoft Store, then retry.",
+        )
+    _report(progress, f"winget: installing {package_id} (silent) ...")
+    r = process.run(
+        [
+            "winget", "install", "--id", package_id, "--exact", "--silent",
+            "--accept-package-agreements", "--accept-source-agreements",
+            "--disable-interactivity",
+        ],
+        timeout=1800,
+    )
+    process.refresh_path()
+    if not r.ok:
+        return StepResult(False, f"winget failed for {package_id}", r.outline())
+    return StepResult(True, f"{package_id} installed via winget")
+
+
+# ---------------------------------------------------------------------------
+# Module A - Ollama + nanbeige
+# ---------------------------------------------------------------------------
+
+def ensure_ollama(progress: ProgressFn | None = None) -> StepResult:
+    """Guarantee Ollama is installed AND listening on :11434."""
+    installed = process.which("ollama") is not None
+    if installed and process.is_port_open(config.OLLAMA_HOST, config.OLLAMA_PORT):
+        return StepResult(True, "Ollama already installed and running")
+
+    if not installed:
+        res = winget_install(config.OLLAMA_WINGET_ID, progress)
+        if not res.ok:
+            return res
+        if process.which("ollama") is None:
+            process.refresh_path()
+        if process.which("ollama") is None:
+            return StepResult(
+                False, "Ollama was installed but is not on PATH",
+                "Log off / log on once so Windows refreshes PATH, then retry.",
+            )
+
+    # The Ollama installer usually autostarts the server; otherwise spawn it.
+    if not process.wait_for_port(config.OLLAMA_HOST, config.OLLAMA_PORT, timeout_s=90):
+        _report(progress, "Starting 'ollama serve' in the background ...")
+        process.spawn_background(["ollama", "serve"],
+                                 log_path=str(config.LOG_DIR / "ollama.log"))
+        if not process.wait_for_port(config.OLLAMA_HOST, config.OLLAMA_PORT, timeout_s=60):
+            return StepResult(
+                False, "Ollama did not open port 11434",
+                f"See {config.LOG_DIR / 'ollama.log'}",
+            )
+    return StepResult(True, "Ollama running on port 11434")
+
+
+def nanbeige_installed() -> bool:
+    ok, data = process.http_get_json(f"{config.OLLAMA_BASE_URL}/api/tags")
+    if not ok or not isinstance(data, dict):
+        return False
+    return any(
+        str(m.get("name", "")).split(":")[0] == config.NANBEIGE_MODEL
+        for m in data.get("models", [])
+    )
+
+
+def write_modelfile() -> Path:
+    """(Re)generate the Modelfile pointing at the HF GGUF weights."""
+    content = (
+        f"# Auto-generated by {config.APP_NAME} v{config.APP_VERSION} - safe to regenerate\n"
+        f"FROM {config.NANBEIGE_HF_URL}\n"
+        f"# PARAMETER num_ctx 8192  # uncomment to enlarge the context window\n"
+    )
+    config.MODELFILE_PATH.write_text(content, encoding="utf-8")
+    return config.MODELFILE_PATH
+
+
+def ensure_nanbeige(progress: ProgressFn | None = None) -> StepResult:
+    """Create the nanbeige model from the HF GGUF and warm it into RAM."""
+    if nanbeige_installed():
+        warm = warm_nanbeige(progress)
+        detail = "weights re-pinned in RAM" if warm.ok else f"warm-up: {warm.detail}"
+        return StepResult(True, f"Model '{config.NANBEIGE_MODEL}' already present", detail)
+
+    _report(progress, f"Creating model '{config.NANBEIGE_MODEL}' from {config.NANBEIGE_HF_REPO}")
+    _report(progress, "Downloading GGUF weights from Hugging Face (multi-GB; be patient) ...")
+    write_modelfile()
+    r = process.run(
+        ["ollama", "create", config.NANBEIGE_MODEL, "--file", str(config.MODELFILE_PATH)],
+        timeout=7200,  # the actual weight download can take a long time
+    )
+    if not r.ok:
+        return StepResult(False, "Could not create the nanbeige model", r.outline())
+    if not nanbeige_installed():
+        return StepResult(False, "ollama create returned success but model is missing",
+                          r.outline())
+
+    warm = warm_nanbeige(progress)
+    return StepResult(
+        warm.ok, f"Model '{config.NANBEIGE_MODEL}' created",
+        "loaded into RAM" if warm.ok else f"warm-up failed: {warm.detail}",
+    )
+
+
+def warm_nanbeige(progress: ProgressFn | None = None) -> StepResult:
+    """Pin the weights in RAM via /api/generate with a long keep_alive."""
+    _report(progress, "Pre-loading nanbeige into RAM (keep_alive) ...")
+    payload = {
+        "model": config.NANBEIGE_MODEL,
+        "prompt": "ping",
+        "stream": False,
+        "keep_alive": config.MODEL_KEEP_ALIVE,
+    }
+    ok, data = process.http_post_json(
+        f"{config.OLLAMA_BASE_URL}/api/generate", payload, timeout=300
+    )
+    if ok:
+        return StepResult(True, "nanbeige warm in RAM")
+    return StepResult(False, "warm-up /api/generate failed", str(data))
+
+
+# ---------------------------------------------------------------------------
+# Module B - Node.js / pnpm / git
+# ---------------------------------------------------------------------------
+
+def ensure_nodejs(progress: ProgressFn | None = None) -> StepResult:
+    r = process.run(["node", "--version"], timeout=30)
+    if r.ok:
+        return StepResult(True, f"Node.js {r.stdout.strip()} detected")
+
+    res = winget_install(config.NODE_WINGET_ID, progress)
+    if not res.ok:
+        return res
+    r = process.run(["node", "--version"], timeout=30)
+    if r.ok:
+        return StepResult(True, f"Node.js {r.stdout.strip()} installed")
+    return StepResult(
+        False, "Node.js installed but not reachable",
+        "Open a new terminal once (PATH refresh) and press Retry.",
+    )
+
+
+def ensure_pnpm(progress: ProgressFn | None = None) -> StepResult:
+    r = process.run(["pnpm", "--version"], timeout=60)
+    if r.ok:
+        return StepResult(True, f"pnpm {r.stdout.strip()} detected")
+
+    _report(progress, "Installing pnpm globally via npm ...")
+    r = process.run(["npm", "install", "--global", "pnpm"], timeout=600)
+    if not r.ok:
+        return StepResult(False, "pnpm installation failed", r.outline())
+    v = process.run(["pnpm", "--version"], timeout=60)
+    return StepResult(v.ok, "pnpm installed",
+                      v.stdout.strip() if v.ok else "verify with: pnpm --version")
+
+
+def ensure_git(progress: ProgressFn | None = None) -> StepResult:
+    r = process.run(["git", "--version"], timeout=30)
+    if r.ok:
+        return StepResult(True, f"git {r.stdout.strip().split()[-1]} detected")
+    res = winget_install(config.GIT_WINGET_ID, progress)
+    if not res.ok:
+        return res
+    r = process.run(["git", "--version"], timeout=30)
+    return StepResult(r.ok, "git installed", r.outline() if not r.ok else "")
+
+
+# ---------------------------------------------------------------------------
+# Module B - DeepSeek Harness provider injection
+# ---------------------------------------------------------------------------
+
+def inject_dsh_provider(progress: ProgressFn | None = None) -> StepResult:
+    """Point DeepSeek Harness at the local Ollama provider (idempotent).
+
+    Strategy (belt and braces):
+      1. merge a ``local-ollama`` entry into ``~/.dsh/config.json``
+      2. ensure ``~/.dsh/.credentials.yaml`` references OLLAMA_API_KEY=ollama
+         (same ``refs:`` format DSH itself writes)
+      3. environment variables are injected at spawn time by the orchestrator
+    """
+    outcomes: list[str] = []
+    failures = 0
+
+    # --- 1) config.json -----------------------------------------------------
+    try:
+        path = config.DSH_CONFIG_FILE
+        cfg: dict = {}
+        if path.exists():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    cfg = loaded
+            except json.JSONDecodeError:
+                backup = path.with_suffix(".json.bak")
+                backup.write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
+                outcomes.append(f"invalid config.json backed up to {backup.name}")
+        providers = cfg.get("providers")
+        if not isinstance(providers, list):
+            providers = []
+
+        entry = {
+            "id": config.DSH_PROVIDER_ID,
+            "name": "Ollama (local nanbeige)",
+            "baseUrl": "http://127.0.0.1:11434/v1",
+            "modelId": config.NANBEIGE_MODEL,
+            "apiKeyEnv": "OLLAMA_API_KEY",
+        }
+        for i, existing in enumerate(providers):
+            if isinstance(existing, dict) and existing.get("id") == entry["id"]:
+                providers[i] = {**existing, **entry}
+                break
+        else:
+            providers.append(entry)
+        cfg["providers"] = providers
+        cfg.setdefault("defaultProviderId", config.DSH_PROVIDER_ID)
+
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+        outcomes.append(f"provider merged into {path}")
+    except OSError as exc:
+        failures += 1
+        outcomes.append(f"config.json FAILED: {exc!r}")
+
+    # --- 2) .credentials.yaml -------------------------------------------------
+    try:
+        path = config.DSH_CREDENTIALS_FILE
+        if path.exists() and "OLLAMA_API_KEY:" in path.read_text(encoding="utf-8"):
+            outcomes.append("credentials already reference OLLAMA_API_KEY")
+        else:
+            if path.exists():
+                lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+            else:
+                lines = ["version: 1\n", "records: {}\n", "refs:\n"]
+            ref_line = "  OLLAMA_API_KEY: ollama\n"
+            insert_at = None
+            for idx, line in enumerate(lines):
+                if re.match(r"^refs:\s*$", line):
+                    insert_at = idx + 1  # order inside a YAML mapping is irrelevant
+                    break
+            if insert_at is None:
+                if lines and not lines[-1].endswith("\n"):
+                    lines[-1] += "\n"
+                lines.append("refs:\n")
+                insert_at = len(lines)
+            lines.insert(insert_at, ref_line)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("".join(lines), encoding="utf-8")
+            outcomes.append("credentials: OLLAMA_API_KEY=ollama added")
+    except OSError as exc:
+        failures += 1
+        outcomes.append(f"credentials FAILED: {exc!r}")
+
+    ok = failures == 0
+    _report(progress, f"DSH provider injection: {'ok' if ok else 'with errors'}")
+    return StepResult(ok, "DeepSeek Harness provider injection", "; ".join(outcomes))
+
+
+# ---------------------------------------------------------------------------
+# Module B - Hermes multi-agent
+# ---------------------------------------------------------------------------
+
+def hermes_configured() -> bool:
+    return bool(config.HERMES_REPO_URL or config.HERMES_PIP_PACKAGE)
+
+
+def write_hermes_env() -> Path:
+    """Write the .env that pins Hermes strictly to the local model."""
+    lines = [f"{key}={value}" for key, value in config.HERMES_ENV.items()]
+    lines.append("# Managed by AI-Stack - safe to regenerate")
+    config.HERMES_DIR.mkdir(parents=True, exist_ok=True)
+    env_path = config.HERMES_DIR / ".env"
+    env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return env_path
+
+
+def _install_hermes_deps(progress: ProgressFn | None) -> StepResult:
+    """Install project dependencies based on which manifest files exist."""
+    if _DEPS_MARKER.exists():
+        return StepResult(True, "Hermes dependencies already installed")
+
+    results: list[StepResult] = []
+
+    if (config.HERMES_DIR / "requirements.txt").exists():
+        py = _python_exe()
+        if py is None:
+            return StepResult(False, "Python on PATH is required for Hermes (pip deps)")
+        _report(progress, "Hermes: pip install -r requirements.txt ...")
+        r = process.run([py, "-m", "pip", "install", "--quiet", "-r", "requirements.txt"],
+                        cwd=str(config.HERMES_DIR), timeout=1800)
+        results.append(StepResult(r.ok, "pip requirements", r.outline() if not r.ok else ""))
+
+    if (config.HERMES_DIR / "package.json").exists():
+        _report(progress, "Hermes: npm install ...")
+        r = process.run(["npm", "install", "--no-audit", "--no-fund"],
+                        cwd=str(config.HERMES_DIR), timeout=1800)
+        results.append(StepResult(r.ok, "npm install", r.outline() if not r.ok else ""))
+
+    if not results and not (config.HERMES_DIR / "pyproject.toml").exists():
+        results.append(StepResult(True, "no manifest found - nothing to install"))
+
+    failed = [res for res in results if not res.ok]
+    if failed:
+        return StepResult(False, "Hermes dependency installation failed",
+                          "; ".join(f.detail for f in failed if f.detail))
+
+    _DEPS_MARKER.write_text("ok\n", encoding="utf-8")
+    return StepResult(True, "Hermes dependencies installed")
+
+
+def reset_hermes_deps_marker() -> None:
+    """Force dependency re-installation on the next ensure_hermes() call."""
+    _DEPS_MARKER.unlink(missing_ok=True)
+
+
+def ensure_hermes(progress: ProgressFn | None = None) -> StepResult:
+    """Clone/install Hermes, write its .env and install dependencies."""
+    if not hermes_configured():
+        return StepResult(
+            False, "Hermes is not configured",
+            "Set HERMES_REPO_URL (git) or HERMES_PIP_PACKAGE (pip) in "
+            f"{config.OVERRIDE_FILE} and press Retry.",
+        )
+
+    # --- pip distribution ----------------------------------------------------
+    if config.HERMES_PIP_PACKAGE:
+        py = _python_exe()
+        if py is None:
+            return StepResult(False, "Python on PATH is required for Hermes (pip)")
+        r = process.run([py, "-m", "pip", "install", "--quiet", config.HERMES_PIP_PACKAGE],
+                        timeout=1800)
+        if not r.ok:
+            return StepResult(False, f"pip install {config.HERMES_PIP_PACKAGE} failed",
+                              r.outline())
+        env_path = write_hermes_env()
+        return StepResult(True, f"Hermes ({config.HERMES_PIP_PACKAGE}) installed",
+                          f".env -> {env_path}")
+
+    # --- git distribution ----------------------------------------------------
+    res_git = ensure_git(progress)
+    if not res_git.ok:
+        return res_git
+
+    if (config.HERMES_DIR / ".git").exists():
+        _report(progress, "Hermes: repository already cloned")
+    elif config.HERMES_DIR.exists() and any(config.HERMES_DIR.iterdir()):
+        return StepResult(
+            False, f"{config.HERMES_DIR} exists but is not a git clone",
+            "Delete that folder and press Retry.",
+        )
+    else:
+        _report(progress, f"Hermes: cloning {config.HERMES_REPO_URL} ...")
+        r = process.run(["git", "clone", "--depth", "1", config.HERMES_REPO_URL,
+                         str(config.HERMES_DIR)], timeout=1800)
+        if not r.ok:
+            return StepResult(False, "git clone failed", r.outline())
+
+    env_path = write_hermes_env()
+    deps = _install_hermes_deps(progress)
+    if not deps.ok:
+        return deps
+    return StepResult(True, "Hermes ready", f".env -> {env_path}")

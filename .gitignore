@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+
+# Build outputs
+dist/
+build/output/
+*.spec.bak
+
+# Locals
+*.log
+.DS_Store
+Thumbs.db
