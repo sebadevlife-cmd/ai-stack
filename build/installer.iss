@@ -13,10 +13,10 @@
 #define MyAppVersion "1.0.0"
 #define MyAppPublisher "AI-Stack DevOps"
 #define MyAppExeName "AI-Stack-Dashboard.exe"
-#define MyAppId "{7B4A2C9E-5F18-4A6D-9E2B-3C1D8F5A0B47}"
+; AppId: literal GUID - the doubled "{{" escapes the brace for the ISPP preprocessor.
 
 [Setup]
-AppId={#MyAppId}
+AppId={{7B4A2C9E-5F18-4A6D-9E2B-3C1D8F5A0B47}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppPublisher={#MyAppPublisher}
